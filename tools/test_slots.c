@@ -47,6 +47,10 @@ int main(void)
       const void *bm = NULL; uint64_t bo = 0; nvmtl_mb_note(&mb, imgA, memA, 4096); nvmtl_mb_note(&mb, imgB, memA, 1 << 20);
       ARM("an image's newest bind gives its memory and offset", nvmtl_mb_find(&mb, imgB, &bm, &bo) && bm == memA && bo == (1 << 20) && nvmtl_mb_find(&mb, imgA, &bm, &bo) && bo == 4096);
       ARM("an image never bound is not found (negative control)", nvmtl_mb_find(&mb, (void *)0x99, &bm, &bo) == 0);
+      const void *imgC = (void *)0xc0;
+      for (uint32_t k = 0; k < NVMTL_MB_N + 4; k++) nvmtl_mb_note(&mb, (const void *)(uintptr_t)(0x1000 + k), memA, k);
+      nvmtl_mb_note(&mb, imgC, memA, 111); nvmtl_mb_note(&mb, imgC, memA, 222);
+      ARM("the bind ring keeps the newest bind of each image after it wraps and evicts the oldest", nvmtl_mb_find(&mb, imgC, &bm, &bo) && bo == 222 && !nvmtl_mb_find(&mb, (const void *)(uintptr_t)(0x1000 + 5), &bm, &bo) && nvmtl_mb_find(&mb, (const void *)(uintptr_t)(0x1000 + 6), &bm, &bo) && bo == 6);
       nvmtl_mm_add(&mm, memA, 0x2ef000000ull, 64 << 20, 0, "nvmtl_vk_heap_create_body", 90);   /* restore a live record for the later arms */ }
     /* the negative control: A dies, the slot is dropped (dummies at 0, 2-4), then reused by B which rewrites binding 0 ONLY */
     nvmtl_im_died(&im, imgA, 150);

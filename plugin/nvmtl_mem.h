@@ -11,11 +11,24 @@
 #include <stdio.h>
 #include <string.h>
 
-typedef struct { const void *mem; uint64_t base, size, seq, died; uint32_t type; char kind[40]; } nvmtl_mm_entry;
-typedef struct { nvmtl_mm_entry *e; uint32_t n, cap; uint64_t live, unbased; } nvmtl_mm_state;
-typedef struct { const void *img, *mem; uint64_t off; } nvmtl_mb_entry;
-enum { NVMTL_MB_N = 4096 };
-typedef struct { nvmtl_mb_entry e[NVMTL_MB_N]; uint32_t n; } nvmtl_mb_state;   /* the last image binds: image -> memory + offset */
+typedef struct { const void *mem; uint64_t base, size, seq, died; uint32_t type, chain; char kind[40]; } nvmtl_mm_entry;
+enum { NVMTL_MM_BUCKETS = 16384 };
+typedef struct { nvmtl_mm_entry *e; uint32_t n, cap; uint64_t live, unbased; uint32_t heads[NVMTL_MM_BUCKETS]; } nvmtl_mm_state;
+typedef struct { const void *img, *mem; uint64_t off; uint32_t chain; } nvmtl_mb_entry;
+enum { NVMTL_MB_N = 4096, NVMTL_MB_BUCKETS = 4096 };
+typedef struct { nvmtl_mb_entry e[NVMTL_MB_N]; uint32_t n; uint32_t heads[NVMTL_MB_BUCKETS]; } nvmtl_mb_state;   /* the last image binds: image -> memory + offset */
+static inline uint32_t nvmtl_mm_bucket(const void *mem)
+{
+    uint64_t key = (uint64_t)(uintptr_t)mem;
+    key ^= key >> 33; key *= UINT64_C(0xff51afd7ed558ccd); key ^= key >> 33;
+    return (uint32_t)key & (NVMTL_MM_BUCKETS - 1);
+}
+static inline uint32_t nvmtl_mb_bucket(const void *img)
+{
+    uint64_t key = (uint64_t)(uintptr_t)img;
+    key ^= key >> 33; key *= UINT64_C(0xff51afd7ed558ccd); key ^= key >> 33;
+    return (uint32_t)key & (NVMTL_MB_BUCKETS - 1);
+}
 
 /* "ALIVE" or "DIED at seq N" */
 static inline const char *nvmtl_mm_liveness(uint64_t died, char *buf, size_t cap) { if (died) snprintf(buf, cap, "DIED at seq %llu", (unsigned long long)died); else snprintf(buf, cap, "ALIVE"); return buf; }
@@ -24,7 +37,9 @@ static inline uint32_t nvmtl_mm_add(nvmtl_mm_state *s, const void *mem, uint64_t
     if (!mem) return 0;
     if (s->n == s->cap) { const uint32_t cap = s->cap ? s->cap * 2 : 1024; nvmtl_mm_entry *e = (nvmtl_mm_entry *)realloc(s->e, (size_t)cap * sizeof *e); if (!e) return 0; s->e = e; s->cap = cap; }
     nvmtl_mm_entry *e = &s->e[s->n++];
-    e->mem = mem; e->base = base; e->size = size; e->type = type; e->seq = seq; e->died = 0; snprintf(e->kind, sizeof e->kind, "%s", kind ? kind : "?");
+    e->mem = mem; e->base = base; e->size = size; e->type = type; e->seq = seq; e->died = 0;
+    { const uint32_t b = nvmtl_mm_bucket(mem); e->chain = s->heads[b]; s->heads[b] = s->n; }
+    snprintf(e->kind, sizeof e->kind, "%s", kind ? kind : "?");
     s->live++; if (!base) s->unbased++;
     return s->n;
 }
@@ -32,7 +47,8 @@ static inline uint32_t nvmtl_mm_add(nvmtl_mm_state *s, const void *mem, uint64_t
 static inline nvmtl_mm_entry *nvmtl_mm_by_mem(const nvmtl_mm_state *s, const void *mem)
 {
     if (!mem) return NULL;
-    for (uint32_t i = s->n; i-- > 0;) if (s->e[i].mem == mem) return &s->e[i];
+    for (uint32_t id = s->heads[nvmtl_mm_bucket(mem)]; id && id <= s->n; id = s->e[id - 1].chain)
+        if (s->e[id - 1].mem == mem) return &s->e[id - 1];
     return NULL;
 }
 static inline void nvmtl_mm_died(nvmtl_mm_state *s, const void *mem, uint64_t seq)
@@ -64,13 +80,24 @@ static inline uint32_t nvmtl_mm_dump(const nvmtl_mm_state *s, FILE *f)
 
 static inline void nvmtl_mb_note(nvmtl_mb_state *s, const void *img, const void *mem, uint64_t off)
 {
-    nvmtl_mb_entry *e = &s->e[s->n % NVMTL_MB_N]; e->img = img; e->mem = mem; e->off = off; s->n++;
+    const uint32_t idx = s->n % NVMTL_MB_N;
+    if (s->n >= NVMTL_MB_N && s->e[idx].img) {
+        const uint32_t ob = nvmtl_mb_bucket(s->e[idx].img);
+        uint32_t *p = &s->heads[ob];
+        while (*p && *p != idx + 1) p = &s->e[*p - 1].chain;
+        if (*p == idx + 1) *p = s->e[idx].chain;
+    }
+    nvmtl_mb_entry *e = &s->e[idx]; e->img = img; e->mem = mem; e->off = off;
+    if (img) { const uint32_t b = nvmtl_mb_bucket(img); e->chain = s->heads[b]; s->heads[b] = idx + 1; }
+    else e->chain = 0;
+    s->n++;
 }
 /* the newest bind of an image handle: its memory and offset; 0 when the ring no longer holds it */
 static inline int nvmtl_mb_find(const nvmtl_mb_state *s, const void *img, const void **mem, uint64_t *off)
 {
-    const uint32_t n = s->n < NVMTL_MB_N ? s->n : NVMTL_MB_N;
-    for (uint32_t k = 0; k < n; k++) { const nvmtl_mb_entry *e = &s->e[(s->n - 1 - k) % NVMTL_MB_N]; if (e->img == img) { *mem = e->mem; *off = e->off; return 1; } }
+    if (!img) return 0;
+    for (uint32_t id = s->heads[nvmtl_mb_bucket(img)]; id; id = s->e[id - 1].chain)
+        if (s->e[id - 1].img == img) { *mem = s->e[id - 1].mem; *off = s->e[id - 1].off; return 1; }
     return 0;
 }
 #endif
